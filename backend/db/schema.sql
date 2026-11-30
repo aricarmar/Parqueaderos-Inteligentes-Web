@@ -40,9 +40,14 @@ CREATE TABLE IF NOT EXISTS residente (
   deuda                   NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (deuda >= 0),
   puntaje_administrativo  SMALLINT      NOT NULL DEFAULT 0 CHECK (puntaje_administrativo BETWEEN 0 AND 5),
   tiene_discapacidad      BOOLEAN       NOT NULL DEFAULT FALSE,
+  tipo_residente          VARCHAR(15)   NOT NULL DEFAULT 'propietario'
+                          CHECK (tipo_residente IN ('propietario','arrendatario')),
   creado_en               TIMESTAMPTZ   NOT NULL DEFAULT now(),
   actualizado_en          TIMESTAMPTZ   NOT NULL DEFAULT now()
 );
+-- Bases creadas antes de distinguir propietario y arrendatario
+ALTER TABLE residente ADD COLUMN IF NOT EXISTS tipo_residente VARCHAR(15) NOT NULL DEFAULT 'propietario'
+  CHECK (tipo_residente IN ('propietario','arrendatario'));
 CREATE INDEX IF NOT EXISTS residente_vivienda_idx ON residente(vivienda_id);
 
 -- ---------------------------------------------------------------------
@@ -202,3 +207,7 @@ CREATE TABLE IF NOT EXISTS respaldo (
   disparador      VARCHAR(20)  NOT NULL DEFAULT 'automatico' CHECK (disparador IN ('automatico','manual')),
   creado_en       TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+-- Copia del respaldo dentro de la base gestionada (Neon): no se pierde si el servidor de la API se reinicia
+ALTER TABLE respaldo ADD COLUMN IF NOT EXISTS contenido BYTEA;
+ALTER TABLE respaldo ADD COLUMN IF NOT EXISTS enviado_correo_en TIMESTAMPTZ;

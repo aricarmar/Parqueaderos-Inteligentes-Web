@@ -5,6 +5,10 @@
 import { sql } from '../src/db.js';
 import { hashPassword } from '../src/auth.js';
 import { confirmDraw } from '../src/services/draw.js';
+import { demoName } from './nombres_demo.js';
+import { demoPlate, demoVehicleInfo, demoVehicleType } from './placas_demo.js';
+import { demoDebt } from './deudas_demo.js';
+import { demoResidentType } from './tipos_demo.js';
 
 function isoDate(d) {
   return d.toISOString().slice(0, 10);
@@ -18,9 +22,9 @@ function addMonths(d, m) {
 const TOTAL_HOUSES = 300;
 
 const RESIDENTS = [
-  ['Miguel Ángel Pinilla', '1012345678', '', '150', 'JEEP', 'WRANGLER 2025', 'Rojo', 'ABC123', 'carro', 0, 1, false],
-  ['Ariadna Cardona', '1023456789', '', '201', 'MAZDA', '3 2022', 'Gris', 'XYZ789', 'carro', 0, 0, false],
-  ['Julián Montoya', '1034567890', '', '205', 'RENAULT', 'LOGAN 2019', 'Blanco', 'JKL456', 'carro', 0, 2, false],
+  ['Mauricio Salazar', '1012345678', '', '150', 'JEEP', 'WRANGLER 2025', 'Rojo', 'ABC123', 'carro', 0, 1, false],
+  ['Catalina Ospina', '1023456789', '', '201', 'MAZDA', '3 2022', 'Gris', 'XYZ789', 'carro', 0, 0, false],
+  ['Gustavo Quintero', '1034567890', '', '205', 'RENAULT', 'LOGAN 2019', 'Blanco', 'JKL456', 'carro', 0, 2, false],
   ['Juan Pérez', '12345678', '', '101', 'CHEVROLET', 'SPARK 2018', 'Azul', 'BCD234', 'carro', 0, 0, false],
   ['María Gómez', '87654321', '', '102', 'KIA', 'PICANTO 2021', 'Negro', 'EFG567', 'carro', 150000, 0, false],
   ['Carlos López', '111222333', '', '103', null, null, null, null, null, 0, 0, false],
@@ -58,9 +62,9 @@ async function main() {
       const [h] = await tx`INSERT INTO vivienda (bloque, numero) VALUES ('', ${number})
                            ON CONFLICT (bloque, numero) DO UPDATE SET numero = EXCLUDED.numero RETURNING id`;
       const [r] = await tx`
-        INSERT INTO residente (vivienda_id, nombre_completo, numero_documento, telefono, correo, deuda, puntaje_administrativo, tiene_discapacidad, creado_en)
+        INSERT INTO residente (vivienda_id, nombre_completo, numero_documento, telefono, correo, deuda, puntaje_administrativo, tiene_discapacidad, tipo_residente, creado_en)
         VALUES (${h.id}, ${name}, ${doc}, ${'3' + doc.slice(-9).padStart(9, '0')},
-                ${name.split(' ')[0].toLowerCase() + '@correo.com'}, ${debt}, ${score}, ${disability}, ${createdAt})
+                ${name.split(' ')[0].toLowerCase() + '@correo.com'}, ${debt}, ${score}, ${disability}, ${demoResidentType(number)}, ${createdAt})
         RETURNING id`;
       if (plate) {
         await tx`INSERT INTO vehiculo (residente_id, placa, tipo, marca, modelo, color)
@@ -72,30 +76,35 @@ async function main() {
     }
 
     // Un residente por cada una de las demás casas (1 a 300): hay mucha más demanda que celdas
-    const first = ['Ana', 'Luis', 'Paula', 'Jorge', 'Daniela', 'Óscar', 'Carolina', 'Mateo', 'Juliana', 'Santiago', 'Lina', 'Ricardo', 'Sara', 'Andrés', 'Valeria', 'Tomás'];
-    const last = ['García', 'Martínez', 'Sánchez', 'Díaz', 'Ruiz', 'Jiménez', 'Ortiz', 'Silva', 'Mendoza', 'Rincón', 'Castro', 'Vargas', 'Rojas'];
-    const letters = 'BCDFGHJKLMNPRSTVWXYZ';
+    const takenPlates = new Set(RESIDENTS.map((r) => r[7]).filter(Boolean));
     const usedHouses = new Set(RESIDENTS.map((r) => r[3]));
     let i = 0;
     for (let n = 1; n <= TOTAL_HOUSES; n++) {
       const number = String(n);
       if (usedHouses.has(number)) continue;
-      const name = `${first[i % first.length]} ${last[(i * 7) % last.length]} ${last[(i * 3 + 1) % last.length]}`;
+      const name = demoName(i);
       const [h] = await tx`INSERT INTO vivienda (bloque, numero) VALUES ('', ${number})
                            ON CONFLICT (bloque, numero) DO UPDATE SET numero = EXCLUDED.numero RETURNING id`;
       const doc = String(1100000000 + i * 7919);
       const [r] = await tx`
-        INSERT INTO residente (vivienda_id, nombre_completo, numero_documento, telefono, deuda, puntaje_administrativo, creado_en)
+        INSERT INTO residente (vivienda_id, nombre_completo, numero_documento, telefono, deuda, puntaje_administrativo, tipo_residente, creado_en)
         VALUES (${h.id}, ${name}, ${doc}, ${'31' + String(20000000 + i * 131).padStart(8, '0')},
-                ${i % 8 === 0 ? 85000 : 0}, ${i % 13 === 0 ? 1 : 0}, ${createdAt}) RETURNING id`;
+                ${i % 8 === 0 ? demoDebt(i) : 0}, ${i % 13 === 0 ? 1 : 0}, ${demoResidentType(number)}, ${createdAt}) RETURNING id`;
       if (i % 5 !== 4) {
-        const plate = 'G' + letters[i % 20] + letters[Math.floor(i / 20) % 20] + String(100 + i);
-        await tx`INSERT INTO vehiculo (residente_id, placa, tipo) VALUES (${r.id}, ${plate}, ${i % 6 === 0 ? 'moto' : 'carro'})`;
+        const type = demoVehicleType(i);
+        const plate = demoPlate(i, type, takenPlates);
+        const v = demoVehicleInfo(i, type);
+        await tx`INSERT INTO vehiculo (residente_id, placa, tipo, marca, modelo, color)
+                 VALUES (${r.id}, ${plate}, ${type}, ${v.brand}, ${v.model}, ${v.color})`;
       }
       await tx`INSERT INTO cuenta_usuario (usuario, nombre_completo, hash_contrasena, rol, residente_id)
                VALUES (${'casa' + number}, ${name}, ${residentPw}, 'residente', ${r.id})`;
       i++;
     }
+
+    // Las casas arrendadas quedan marcadas como no habitadas por el propietario
+    await tx`UPDATE vivienda h SET habitada_por_propietario = NOT EXISTS (
+               SELECT 1 FROM residente r WHERE r.vivienda_id = h.id AND r.tipo_residente = 'arrendatario')`;
 
     const adminPw = await hashPassword('admin123');
     await tx`INSERT INTO cuenta_usuario (usuario, nombre_completo, hash_contrasena, rol)

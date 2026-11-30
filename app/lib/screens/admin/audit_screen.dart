@@ -34,6 +34,7 @@ const _actionLabels = {
   'usuario_desbloqueado': 'Usuario desbloqueado',
   'crear_residente': 'Residente creado',
   'editar_residente': 'Residente editado',
+  'marcar_al_dia': 'Residente marcado al día',
   'inactivar_residente': 'Residente inactivado',
   'crear_vehiculo': 'Vehículo creado',
   'editar_vehiculo': 'Vehículo editado',
@@ -56,6 +57,7 @@ const _actionLabels = {
   'crear_celdas': 'Celdas creadas',
   'editar_celda': 'Celda editada',
   'eliminar_celda': 'Celda eliminada',
+  'eliminar_celda_con_historial': 'Celda eliminada con su historial',
   'eliminar_celdas': 'Celdas eliminadas',
   'eliminar_residente': 'Residente eliminado',
   'inactivar_vehiculo': 'Vehículo retirado',
@@ -139,7 +141,7 @@ class _AuditTabState extends State<_AuditTab> {
             key: ValueKey(_action),
             load: () async => asList(await session.api.get('/audit', query: {'action': _action, 'limit': 300})),
             builder: (context, list, reload) => list.isEmpty
-                ? const EmptyView(message: 'Sin registros')
+                ? const EmptyView(message: 'No hay registros con estos filtros. Pruebe con otro tipo de acción u otras fechas.')
                 : RefreshIndicator(
                     onRefresh: reload,
                     child: ListView.separated(
@@ -246,7 +248,7 @@ class _BackupsTabState extends State<_BackupsTab> {
               ],
             ),
           ),
-          if (list.isEmpty) const EmptyView(message: 'Aún no hay respaldos'),
+          if (list.isEmpty) const EmptyView(message: 'Aún no hay respaldos. Toque «Respaldar ahora» para crear el primero.'),
           for (final b in list)
             Card(
               elevation: 0,
@@ -259,12 +261,58 @@ class _BackupsTabState extends State<_BackupsTab> {
                 title: Text(asStr(b['file_name'])),
                 subtitle: Text('${fmtDateTime(b['created_at'])} · ${asStr(b['trigger'])} · '
                     '${(asInt(b['size_bytes']) / 1024).toStringAsFixed(1)} KB'
+                    // Dónde quedó la copia: en la base de datos en la nube y/o en el correo de la administración
+                    '${asBool(b['in_cloud']) ? ' · guardado en la nube' : ''}'
+                    '${b['backup_emailed_at'] != null ? ' · enviado por correo' : ''}'
                     '${b['error'] != null ? '\n${asStr(b['error'])}' : ''}'),
+                trailing: asStr(b['status']) == 'ok'
+                    ? PopupMenuButton<String>(
+                        tooltip: 'Descargar respaldo',
+                        icon: const Icon(Icons.download_outlined),
+                        onSelected: (f) => _download(context, b, f),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'xlsx',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.grid_on),
+                              title: Text('Excel (para consultar)'),
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'json',
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(Icons.data_object),
+                              title: Text('JSON (para restaurar)'),
+                            ),
+                          ),
+                        ],
+                      )
+                    : null,
               ),
             ),
         ],
       ),
     );
+  }
+}
+
+/// Descarga un respaldo: en Excel (una hoja por tabla, para consultarlo) o en JSON (para restaurar).
+Future<void> _download(BuildContext context, Map<String, dynamic> b, String format) async {
+  final bytes = await runAction(context,
+      () => session.api.getBytes('/backups/${asInt(b['id'])}/download', query: {if (format == 'xlsx') 'format': 'xlsx'}));
+  if (bytes == null || !context.mounted) return;
+  final name = format == 'xlsx' ? asStr(b['file_name']).replaceAll('.json', '.xlsx') : asStr(b['file_name']);
+  try {
+    final file = await AppFiles.save(name, bytes);
+    // El Excel se abre de una vez; el JSON solo se guarda (es para restaurar, no para leer)
+    if (format == 'xlsx') await AppFiles.open(file);
+    if (context.mounted) showSnack(context, 'Respaldo guardado en ${file.path}');
+  } catch (_) {
+    if (context.mounted) showSnack(context, 'No se pudo guardar el respaldo en este dispositivo.', error: true);
   }
 }
 

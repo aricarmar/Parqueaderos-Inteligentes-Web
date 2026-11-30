@@ -17,6 +17,30 @@ void main() {
     expect(fmtDate('2026-04-29'), '29/04/2026');
     expect(fmtLongDate('2026-04-29'), 'miércoles, 29 de abril de 2026');
     expect(isoDate(DateTime(2026, 1, 5)), '2026-01-05');
+    // Cuenta regresiva hasta el sorteo
+    final hoy = DateTime(2026, 11, 26, 15, 30);
+    expect(countdown('2026-11-26', hoy), 'Es hoy');
+    expect(countdown('2026-11-27', hoy), 'Falta 1 día');
+    expect(countdown('2026-12-01', hoy), 'Faltan 5 días');
+    expect(countdown('2026-11-20', hoy), isNull);
+  });
+
+  test('último ingreso de un usuario', () {
+    final ahora = DateTime(2026, 11, 29, 22, 15);
+    expect(lastLogin(null, ahora), 'Nunca ha ingresado');
+    expect(lastLogin(DateTime(2026, 11, 29, 22, 14, 40).toIso8601String(), ahora), 'Último ingreso: hace un momento');
+    expect(lastLogin(DateTime(2026, 11, 29, 22, 0).toIso8601String(), ahora), 'Último ingreso: hace 15 min');
+    expect(lastLogin(DateTime(2026, 11, 29, 19, 10).toIso8601String(), ahora), 'Último ingreso: hace 3 h');
+    expect(lastLogin(DateTime(2026, 11, 28, 19, 30).toIso8601String(), ahora), 'Último ingreso: ayer a las 19:30');
+    expect(lastLogin(DateTime(2026, 11, 25, 7, 5).toIso8601String(), ahora), 'Último ingreso: 25/11/2026 a las 07:05');
+  });
+
+  test('valores vacíos y nombres de rol', () {
+    expect(fmtDate(null), '—');
+    expect(fmtDateTime(''), '—');
+    expect(roleLabel('guarda'), 'Guarda de seguridad');
+    expect(roleLabel('residente'), 'Residente');
+    expect(fmtMoney(-2500), '-\$2.500');
   });
 
   test('lectura segura de JSON', () {

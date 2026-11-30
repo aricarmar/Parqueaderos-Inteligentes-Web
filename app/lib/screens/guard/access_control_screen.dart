@@ -1,4 +1,6 @@
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/format.dart';
@@ -21,16 +23,74 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
   Map<String, dynamic>? _check;
   Map<String, dynamic>? _last;
   bool _busy = false;
+  // Hay sugerencias de placa a la vista (Enter elige la resaltada en lugar de consultar)
+  bool _hasSuggestions = false;
+  final _player = AudioPlayer();
+  // Destello de toda la pantalla: verde si se autoriza, rojo si se rechaza
+  Color _flashColor = AppColors.green;
+  bool _flashOn = false;
   int _version = 0;
 
   @override
   void dispose() {
     _plate.dispose();
     _focus.dispose();
+    _player.dispose();
     super.dispose();
   }
 
   String get _plateValue => normalizePlate(_plate.text);
+
+  /// Sugerencias de placas registradas desde la tercera letra; si falla la consulta no se muestra nada.
+  Future<Iterable<Map<String, dynamic>>> _suggestions(TextEditingValue value) async {
+    final q = normalizePlate(value.text);
+    _hasSuggestions = false;
+    if (q.length < 3) return const [];
+    try {
+      final list = asList(await session.api.get('/vehicles', query: {'plate': q, 'limit': 6}));
+      // Si el guarda ya escribió la placa completa y existe, no hace falta sugerir
+      if (list.length == 1 && asStr(list.first['plate']) == q) return const [];
+      _hasSuggestions = list.isNotEmpty;
+      return list;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Aviso para el guarda cuando se rechaza un ingreso: vibración y sonido de alerta.
+  /// El sonido es un archivo propio, así suena igual en el PC y en el celular.
+  Future<void> _alertRejected() async {
+    HapticFeedback.vibrate();
+    _flash(AppColors.red);
+    try {
+      await _player.stop();
+      await _player.play(AssetSource('sounds/ingreso_rechazado.wav'), volume: 1.0);
+    } catch (_) {
+      // Si el dispositivo no puede reproducir audio, queda al menos el sonido del sistema
+      SystemSound.play(SystemSoundType.alert);
+    }
+  }
+
+  /// Confirmación de un registro autorizado: destello verde y un sonido corto y suave.
+  Future<void> _confirmAuthorized() async {
+    _flash(AppColors.green);
+    try {
+      await _player.stop();
+      await _player.play(AssetSource('sounds/ingreso_autorizado.wav'), volume: 0.8);
+    } catch (_) {
+      // Sin audio no pasa nada: queda el destello verde
+    }
+  }
+
+  void _flash(Color color) {
+    setState(() {
+      _flashColor = color;
+      _flashOn = true;
+    });
+    Future.delayed(const Duration(milliseconds: 700), () {
+      if (mounted) setState(() => _flashOn = false);
+    });
+  }
 
   Future<void> _lookup() async {
     if (_plateValue.length < 5) {
@@ -55,6 +115,13 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
     setState(() => _busy = true);
     final r = await runAction(context, () => session.api.post('/movements', {'plate': _plateValue, 'type': type}));
     if (!mounted) return;
+    if (r != null) {
+      if (asBool(asMap(r)['authorized'])) {
+        _confirmAuthorized();
+      } else {
+        _alertRejected();
+      }
+    }
     setState(() {
       _busy = false;
       if (r != null) {
@@ -72,7 +139,7 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
     final wide = isWide(context);
     final panel = _controlPanel();
     final recent = _recentList();
-    return wide
+    final content = wide
         ? Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -81,6 +148,49 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
             ],
           )
         : ListView(children: [panel, SizedBox(height: 420, child: recent)]);
+    return Stack(
+      children: [
+        content,
+        // Destello de color sobre toda la pantalla; no bloquea los toques
+        Positioned.fill(
+          child: IgnorePointer(
+            child: AnimatedOpacity(
+              opacity: _flashOn ? 0.35 : 0,
+              duration: const Duration(milliseconds: 250),
+              child: ColoredBox(color: _flashColor),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Cuántos vehículos hay dentro ahora (celdas ocupadas) y cuántas celdas quedan libres.
+  Widget _insideCounter() {
+    return Loader<Map<String, dynamic>>(
+      load: () async => asMap(await session.api.get('/spots/summary')),
+      reloadOn: const {'spots', 'movement'},
+      builder: (context, s, reload) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.directions_car, color: AppColors.red),
+                const SizedBox(width: 6),
+                Text('Vehículos dentro ahora: ${asInt(s['occupied'])}',
+                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+              ],
+            ),
+            Pill('Celdas libres: ${asInt(s['free'])}', color: AppColors.green),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _controlPanel() {
@@ -90,23 +200,78 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const PageHeader(title: 'Control de acceso', subtitle: 'Registre la entrada y salida de vehículos'),
+        _insideCounter(),
         SectionCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
-                controller: _plate,
+              // Mientras el guarda escribe, se sugieren las placas registradas que coinciden
+              RawAutocomplete<Map<String, dynamic>>(
+                textEditingController: _plate,
                 focusNode: _focus,
-                autofocus: true,
-                textCapitalization: TextCapitalization.characters,
-                inputFormatters: [
-                  FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9 -]')),
-                  LengthLimitingTextInputFormatter(8),
-                ],
-                style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, letterSpacing: 4),
-                textAlign: TextAlign.center,
-                decoration: inputDeco('Placa del vehículo', hint: 'ABC123'),
-                onSubmitted: (_) => _lookup(),
+                displayStringForOption: (v) => asStr(v['plate']),
+                optionsBuilder: _suggestions,
+                onSelected: (v) {
+                  _hasSuggestions = false;
+                  _plate.text = asStr(v['plate']);
+                  _lookup();
+                },
+                fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) => TextField(
+                  controller: controller,
+                  focusNode: focusNode,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.characters,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9 -]')),
+                    LengthLimitingTextInputFormatter(8),
+                  ],
+                  style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, letterSpacing: 4),
+                  textAlign: TextAlign.center,
+                  decoration: inputDeco('Placa del vehículo', hint: 'ABC123'),
+                  // Con sugerencias a la vista, Enter elige la que está resaltada (flechas ↑ ↓)
+                  onSubmitted: (_) {
+                    if (_hasSuggestions) {
+                      onFieldSubmitted();
+                    } else {
+                      _lookup();
+                    }
+                  },
+                ),
+                optionsViewBuilder: (context, onSelected, options) => Align(
+                  alignment: Alignment.topLeft,
+                  child: Material(
+                    elevation: 6,
+                    borderRadius: BorderRadius.circular(16),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 280, maxWidth: 420),
+                      child: ListView.builder(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        shrinkWrap: true,
+                        itemCount: options.length,
+                        itemBuilder: (context, i) {
+                          final v = options.elementAt(i);
+                          // Las flechas ↑ ↓ del teclado mueven la opción resaltada
+                          final highlighted = AutocompleteHighlightedOption.of(context) == i;
+                          if (highlighted) {
+                            SchedulerBinding.instance.addPostFrameCallback((_) {
+                              if (context.mounted) Scrollable.ensureVisible(context, alignment: 0.5);
+                            });
+                          }
+                          return ListTile(
+                            dense: true,
+                            selected: highlighted,
+                            selectedTileColor: AppColors.blue.withAlpha(30),
+                            leading: PlateBadge(asStr(v['plate'])),
+                            title: Text(asStr(v['resident_name']), overflow: TextOverflow.ellipsis),
+                            subtitle: Text('Casa ${asStr(v['house'])}'
+                                '${asStr(v['brand']).isEmpty ? '' : ' · ${asStr(v['brand'])} ${asStr(v['color'])}'}'),
+                            onTap: () => onSelected(v),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
               ),
               const SizedBox(height: 12),
               Row(
@@ -229,6 +394,9 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
                       ? const Pill('Sin parqueadero en el ciclo actual', color: AppColors.red)
                       : Pill('Celda ${asStr(a['spot_code'])} hasta ${fmtDate(a['end_date'])}', color: AppColors.green),
                   if (asBool(c['inside'])) const Pill('Está dentro del conjunto', color: AppColors.amber),
+                  // Otro vehículo de la misma casa ya está en la celda
+                  if (a != null && !asBool(c['inside']) && asBool(a['is_occupied']))
+                    const Pill('Celda ocupada por otro vehículo de la casa', color: AppColors.red),
                   if (canEnter) const Pill('Puede ingresar', color: AppColors.green),
                 ]),
               ],
@@ -250,7 +418,7 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
           ),
           Expanded(
             child: list.isEmpty
-                ? const EmptyView(message: 'Aún no hay movimientos')
+                ? const EmptyView(message: 'Aún no hay movimientos. Escriba una placa y toque ENTRADA para registrar el primero.')
                 : ListView.builder(
                     itemCount: list.length,
                     itemBuilder: (context, i) => movementTile(list[i]),

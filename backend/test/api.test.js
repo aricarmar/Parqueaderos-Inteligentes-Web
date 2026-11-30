@@ -4,6 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
+import { rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 process.env.NODE_ENV = 'test';
@@ -123,6 +124,10 @@ test('login incorrecto y bloqueo tras 5 intentos', async () => {
   const ok = await api('POST', '/auth/login', { username: 'casa101', password: 'residente123' }, null);
   assert.equal(ok.status, 423, 'sigue bloqueado aunque la clave sea correcta');
   const users = await api('GET', '/users');
+  // Las cuentas de las casas salen en orden natural: casa1, casa2, casa3… y no casa1, casa10, casa100
+  const casas = users.data.filter((u) => /^casa\d+$/.test(u.username)).map((u) => Number(u.username.slice(4)));
+  assert.deepEqual(casas.slice(0, 12), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.deepEqual(casas, [...casas].sort((x, y) => x - y));
   const jp = users.data.find((u) => u.username === 'casa101');
   assert.equal(jp.is_blocked, true);
   const reset = await api('POST', `/users/${jp.id}/reset-password`, {});
@@ -172,6 +177,26 @@ test('CRUD de residentes y vehículos con búsqueda', async () => {
   assert.equal(bad.status, 400);
   const detail = await api('GET', `/residents/${c.data.id}`);
   assert.equal(detail.data.vehicles.length, 2);
+  // Filtro «Con deuda» y «Marcar al día»
+  const debtors = await api('GET', '/residents?filter=deuda');
+  assert.ok(debtors.data.length >= 1 && debtors.data.every((r) => Number(r.debt) > 0));
+  assert.ok(debtors.data.some((r) => r.id === c.data.id));
+  assert.equal((await api('POST', `/residents/${c.data.id}/paid`, {}, 'guarda')).status, 403);
+  const paid = await api('POST', `/residents/${c.data.id}/paid`, {});
+  assert.equal(paid.status, 200, JSON.stringify(paid.data));
+  assert.equal(Number(paid.data.debt), 0);
+  assert.equal((await api('POST', `/residents/${c.data.id}/paid`, {})).status, 400, 'ya estaba al día');
+  const [log] = await sql`SELECT detalles FROM auditoria WHERE accion = 'marcar_al_dia' AND entidad_id = ${c.data.id}`;
+  assert.equal(Number(log.details?.deuda_anterior ?? log.detalles?.deuda_anterior), 50000);
+  const [aviso] = await sql`
+    SELECT n.titulo FROM notificacion n JOIN cuenta_usuario u ON u.id = n.cuenta_usuario_id
+    WHERE u.residente_id = ${c.data.id} ORDER BY n.id DESC LIMIT 1`;
+  assert.equal(aviso.title ?? aviso.titulo, 'Su cuenta quedó al día');
+  // Sugerencias de placa del control de acceso: primero las que empiezan igual
+  const sug = await api('GET', '/vehicles?plate=PRB&limit=3', null, 'guarda');
+  assert.equal(sug.status, 200);
+  assert.ok(sug.data.length <= 3);
+  assert.equal(sug.data[0].plate, 'PRB123');
 });
 
 test('mapa de celdas y resumen', async () => {
@@ -182,9 +207,23 @@ test('mapa de celdas y resumen', async () => {
   assert.equal(resSpots.data[0].resident_name, undefined, 'el residente no ve datos de otros');
   const bulk = await api('POST', '/spots/bulk', { prefix: 'M', from: 1, to: 3 });
   assert.equal(bulk.data.created, 3);
+  // Si quien tiene celda entra en deuda: aviso a la administración y la deuda se ve en el mapa (solo admin)
+  const assigned = spots.data.find((s) => s.residente_id ?? s.resident_id);
+  const rid = assigned.residente_id ?? assigned.resident_id;
+  const prev = Number((await api('GET', `/residents/${rid}`)).data.debt);
+  if (prev > 0) await api('PUT', `/residents/${rid}`, { debt: 0 });
+  await api('PUT', `/residents/${rid}`, { debt: 218200 });
+  const [aviso] = await sql`SELECT cuerpo FROM notificacion WHERE titulo = 'Residente con celda entró en deuda' ORDER BY id DESC LIMIT 1`;
+  assert.ok(aviso, 'se avisa a la administración');
+  assert.match(aviso.body ?? aviso.cuerpo, new RegExp(`celda ${assigned.code}.*218\\.200`));
+  const adminMap = await api('GET', '/spots');
+  assert.equal(Number(adminMap.data.find((s) => s.id === assigned.id).resident_debt), 218200);
+  const guardMap = await api('GET', '/spots', null, 'guarda');
+  assert.equal(guardMap.data.find((s) => s.id === assigned.id).resident_debt, undefined);
+  await api('PUT', `/residents/${rid}`, { debt: prev });
 });
 
-test('eliminar celdas: solo las que nunca se han usado', async () => {
+test('eliminar celdas: sin historial de una vez; con historial solo confirmando', async () => {
   const z = await api('POST', '/spots/bulk', { prefix: 'Z', from: 1, to: 3 });
   assert.equal(z.data.created, 3);
   const all = await api('GET', '/spots');
@@ -194,11 +233,40 @@ test('eliminar celdas: solo las que nunca se han usado', async () => {
   const del = await api('DELETE', `/spots/${z01.id}`);
   assert.equal(del.status, 200);
   assert.equal((await api('DELETE', `/spots/${z01.id}`)).status, 404);
-  // Una celda con asignaciones (historial) no se elimina: se debe desactivar
-  const used = all.data.find((s) => s.assignment_id);
+  // Una celda asignada en el ciclo actual nunca se elimina, ni siquiera confirmando
+  const used = all.data.find((s) => s.assignment_id && !s.is_occupied);
   assert.ok(used, 'hay una celda asignada');
   const blocked = await api('DELETE', `/spots/${used.id}`);
   assert.equal(blocked.status, 409);
+  assert.match(blocked.data.error, /Cancele esa asignación/);
+  assert.equal((await api('DELETE', `/spots/${used.id}?force=1`)).status, 409);
+  const busy = all.data.find((s) => s.is_occupied);
+  const busyDel = await api('DELETE', `/spots/${busy.id}?force=1`);
+  assert.equal(busyDel.status, 409);
+  assert.match(busyDel.data.error, /ocupada en este momento/);
+  // Una celda con historial (asignación cancelada y una entrada): la API avisa qué tiene
+  // y, si el administrador confirma, la borra junto con su historial
+  const old = await api('POST', '/spots', { code: 'Z09' });
+  await sql`
+    INSERT INTO asignacion (ciclo_id, residente_id, vehiculo_id, celda_id, metodo, estado)
+    SELECT ciclo_id, residente_id, vehiculo_id, ${old.data.id}, 'manual', 'cancelada'
+    FROM asignacion WHERE id = ${used.assignment_id}`;
+  await sql`
+    INSERT INTO movimiento_vehiculo (placa, vehiculo_id, celda_id, tipo, autorizado)
+    SELECT v.placa, v.id, ${old.data.id}, 'entrada', TRUE
+    FROM asignacion a JOIN vehiculo v ON v.id = a.vehiculo_id WHERE a.id = ${used.assignment_id}`;
+  const warn = await api('DELETE', `/spots/${old.data.id}`);
+  assert.equal(warn.status, 409);
+  assert.equal(warn.data.details.code, 'tiene_historial');
+  assert.match(warn.data.error, /1 asignación .*1 entrada o salida/s);
+  assert.equal((await api('DELETE', `/spots/${old.data.id}?force=1`, null, 'guarda')).status, 403);
+  const forced = await api('DELETE', `/spots/${old.data.id}?force=1`);
+  assert.equal(forced.status, 200, JSON.stringify(forced.data));
+  assert.deepEqual(forced.data.deleted_history, { assignments: 1, movements: 1 });
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM asignacion WHERE celda_id = ${old.data.id}`;
+  assert.equal(n, 0);
+  const [log] = await sql`SELECT accion FROM auditoria WHERE accion = 'eliminar_celda_con_historial'`;
+  assert.ok(log, 'queda en la auditoría');
   // Por rango: elimina Z02 y Z03 y no toca las celdas con historial
   const range = await api('POST', '/spots/bulk-delete', { prefix: 'Z', from: 1, to: 3 });
   assert.equal(range.data.deleted, 2);
@@ -273,8 +341,30 @@ test('entrada autorizada, doble entrada, salida e ingreso no autorizado', async 
   const e2 = await api('POST', '/movements', { plate: free.plate, type: 'entrada' }, 'guarda');
   assert.equal(e2.status, 409);
 
+  // Un segundo carro de la misma casa (por ejemplo, de un familiar) no entra si la celda ya está ocupada
+  const fam = await api('POST', `/residents/${free.resident_id}/vehicles`, { plate: 'FAM123', type: 'carro' });
+  assert.equal(fam.status, 201, JSON.stringify(fam.data));
+  const e3 = await api('POST', '/movements', { plate: 'FAM123', type: 'entrada' }, 'guarda');
+  assert.equal(e3.status, 201);
+  assert.equal(e3.data.authorized, false);
+  assert.ok(e3.data.reason.includes('ya está ocupada'), e3.data.reason);
+
   const s1 = await api('POST', '/movements', { plate: free.plate, type: 'salida' }, 'guarda');
   assert.equal(s1.status, 201);
+
+  // Cuando sale el primero, el carro del familiar sí puede entrar a la celda de la casa
+  const e4 = await api('POST', '/movements', { plate: 'FAM123', type: 'entrada' }, 'guarda');
+  assert.equal(e4.data.authorized, true);
+  assert.equal(e4.data.spot_code, free.spot_code);
+  assert.equal((await api('POST', '/movements', { plate: 'FAM123', type: 'salida' }, 'guarda')).status, 201);
+
+  // Filtros de Movimientos: Autorizados solo trae permitidos y Rechazados solo rechazados
+  const soloOk = await api('GET', '/movements?authorized=true&limit=500');
+  assert.ok(soloOk.data.length > 0 && soloOk.data.every((m) => m.authorized === true));
+  const soloNo = await api('GET', '/movements?authorized=false&limit=500');
+  assert.ok(soloNo.data.length > 0 && soloNo.data.every((m) => m.authorized === false));
+  const todos = await api('GET', '/movements?limit=500');
+  assert.equal(todos.data.length, soloOk.data.length + soloNo.data.length);
   const [spot] = await sql`SELECT ocupada FROM celda WHERE codigo = ${free.spot_code}`;
   assert.equal(spot.is_occupied, false);
 
@@ -282,6 +372,18 @@ test('entrada autorizada, doble entrada, salida e ingreso no autorizado', async 
   assert.equal(bad.data.authorized, false);
   const notif = await api('GET', '/notifications');
   assert.ok(notif.data.items.some((n) => n.title.includes('ZZZ999')));
+
+  // Borrar notificaciones: una, solo las leídas o todas; nadie borra las de otro usuario
+  const one = notif.data.items.find((n) => n.title.includes('ZZZ999'));
+  assert.equal((await api('DELETE', `/notifications/${one.id}`, null, 'guarda')).status, 404);
+  assert.equal((await api('DELETE', `/notifications/${one.id}`)).status, 200);
+  assert.ok(!(await api('GET', '/notifications')).data.items.some((n) => n.id === one.id));
+  await api('POST', '/notifications/read-all');
+  const readDel = await api('DELETE', '/notifications?only=read');
+  assert.equal(readDel.status, 200);
+  assert.equal((await api('GET', '/notifications')).data.items.filter((n) => n.read_at).length, 0);
+  assert.equal((await api('DELETE', '/notifications')).status, 200);
+  assert.equal((await api('GET', '/notifications')).data.items.length, 0);
 
   const reader = await api('POST', '/movements/reader', { plate: free.plate, type: 'entrada' }, null, { 'X-Device-Key': 'lector-123' });
   assert.equal(reader.status, 201);
@@ -317,7 +419,8 @@ test('sorteo del próximo ciclo: preview, reglas de elegibilidad y confirmación
   const freeSpot = pv.data.proposal[0].parking_spot_id;
   const blocked = await api('POST', '/assignments', { cycle_id: next.id, resident_id: repeated, parking_spot_id: freeSpot });
   assert.equal(blocked.status, 409, JSON.stringify(blocked.data));
-  assert.equal(blocked.data.details.code, 'ciclo_anterior');
+  assert.equal(blocked.data.details.code, 'requiere_excepcion');
+  assert.ok(blocked.data.details.problems.includes('ciclo_anterior'));
   const noReason = await api('POST', '/assignments', { cycle_id: next.id, resident_id: repeated, parking_spot_id: freeSpot, force: true });
   assert.equal(noReason.status, 400);
   const forced = await api('POST', '/assignments', {
@@ -327,6 +430,15 @@ test('sorteo del próximo ciclo: preview, reglas de elegibilidad y confirmación
   assert.ok(String(forced.data.notes).includes('Caso de prueba'));
   const canceled = await api('POST', `/assignments/${forced.data.id}/cancel`, { reason: 'prueba' });
   assert.equal(canceled.status, 200, JSON.stringify(canceled.data));
+
+  // Quien tiene deuda tampoco recibe celda a mano, salvo excepción con motivo
+  const [debtor] = await sql`
+    SELECT r.id FROM residente r JOIN vehiculo v ON v.residente_id = r.id AND v.activo
+    WHERE r.deuda > 0 AND r.estado = 'activo' LIMIT 1`;
+  const withDebt = await api('POST', '/assignments', { cycle_id: next.id, resident_id: debtor.id, parking_spot_id: freeSpot });
+  assert.equal(withDebt.status, 409, JSON.stringify(withDebt.data));
+  assert.ok(withDebt.data.details.problems.includes('deuda'));
+  assert.ok(withDebt.data.error.includes('deuda de $'), withDebt.data.error);
 
   // Confirmar la propuesta tal como la vio el administrador
   const proposal = pv.data.proposal.map((p) => ({ resident_id: p.resident_id, parking_spot_id: p.parking_spot_id }));
@@ -342,7 +454,7 @@ test('sorteo del próximo ciclo: preview, reglas de elegibilidad y confirmación
 test('vista del residente', async () => {
   const me = await api('GET', '/me/summary', null, 'res');
   assert.equal(me.status, 200, JSON.stringify(me.data));
-  assert.equal(me.data.resident.full_name, 'Miguel Ángel Pinilla');
+  assert.equal(me.data.resident.full_name, 'Mauricio Salazar');
   assert.ok(['ACTIVO', 'INACTIVO', 'PRÓXIMO'].includes(me.data.turn_status));
   assert.ok(me.data.vehicles.length >= 1);
 });
@@ -383,6 +495,76 @@ test('reportes JSON y CSV, auditoría, dashboard y respaldo', async () => {
   const dl = await fetch(`${base}/backups/${b.data.id}/download`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
   const json = await dl.json();
   assert.ok(json.tables.residente.length >= 300);
+
+  // El respaldo queda guardado en la base de datos: se puede descargar aunque se borre
+  // el disco del servidor (como pasa en Render gratuito al reiniciarse)
+  await rm(process.env.BACKUP_DIR, { recursive: true, force: true });
+  const list = await api('GET', '/backups');
+  assert.equal(list.data.find((x) => x.id === b.data.id).in_cloud, true);
+  const dl2 = await fetch(`${base}/backups/${b.data.id}/download`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  assert.equal(dl2.status, 200);
+  assert.ok((await dl2.json()).tables.residente.length >= 300);
+
+  // El mismo respaldo en Excel, para leerlo (una hoja por tabla, sin contraseñas cifradas)
+  const xl = await fetch(`${base}/backups/${b.data.id}/download?format=xlsx`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  assert.equal(xl.status, 200);
+  assert.ok(xl.headers.get('content-disposition').includes('.xlsx'));
+  const bytes = Buffer.from(await xl.arrayBuffer());
+  assert.equal(bytes.subarray(0, 2).toString(), 'PK');
+
+  // Respaldo automático por fecha: no repite si el último es reciente; sí lo hace si ya pasó un día
+  // (en Render gratuito el servidor se apaga, así que no se puede esperar un temporizador de 24 h)
+  const { runDueBackup } = await import('../src/services/backup.js');
+  assert.equal(await runDueBackup(), null);
+  await sql`UPDATE respaldo SET creado_en = now() - interval '25 hours'`;
+  const due = await runDueBackup();
+  assert.equal(due.status, 'ok');
+  assert.equal(due.trigger, 'automatico');
+  assert.equal(await runDueBackup(), null);
+
+  // Llega al correo de la administración; si el correo falla, el motivo queda en el respaldo
+  await new Promise((r) => setTimeout(r, 300));
+  const mailed = sentMails.find((m) => m.body.subject.startsWith('Respaldo del parqueadero'));
+  assert.ok(mailed && mailed.body.attachment.length === 2);
+  const [okRow] = await sql`SELECT enviado_correo_en, error FROM respaldo WHERE id = ${due.id}`;
+  assert.ok(okRow.backup_emailed_at);
+  const prevAdmins = process.env.EMAIL_ADMINS;
+  process.env.EMAIL_ADMINS = '';
+  const noMail = await api('POST', '/backups', {});
+  await new Promise((r) => setTimeout(r, 200));
+  process.env.EMAIL_ADMINS = prevAdmins;
+  const [errRow] = await sql`SELECT error FROM respaldo WHERE id = ${noMail.data.id}`;
+  assert.match(errRow.error, /No se envió por correo: Falta configurar EMAIL_ADMINS/);
+});
+
+test('residentes: propietario o arrendatario', async () => {
+  // Los datos de demostración traen de los dos tipos
+  const owners = await api('GET', '/residents?filter=propietario');
+  const tenants = await api('GET', '/residents?filter=arrendatario');
+  assert.ok(owners.data.length > 0 && tenants.data.length > 0);
+  assert.ok(tenants.data.every((r) => r.resident_type === 'arrendatario'));
+  assert.equal(owners.data.length + tenants.data.length, (await sql`SELECT count(*)::int AS n FROM residente`)[0].n);
+
+  // Al crear sin decirlo queda como propietario; se puede crear como arrendatario
+  const t = await api('POST', '/residents', {
+    full_name: 'Inquilino Prueba', document_number: '99887766', house_number: '299', resident_type: 'arrendatario',
+  });
+  assert.equal(t.status, 201);
+  assert.equal(t.data.resident_type, 'arrendatario');
+  const [h1] = await sql`SELECT habitada_por_propietario FROM vivienda WHERE id = ${t.data.house_id}`;
+  assert.equal(h1.is_owner_occupied, false);
+
+  // Se cambia a propietario y la casa vuelve a quedar habitada por su dueño (si nadie más es arrendatario)
+  const others = await sql`SELECT count(*)::int AS n FROM residente WHERE vivienda_id = ${t.data.house_id} AND tipo_residente = 'arrendatario' AND id <> ${t.data.id}`;
+  const u = await api('PUT', `/residents/${t.data.id}`, { resident_type: 'propietario' });
+  assert.equal(u.data.resident_type, 'propietario');
+  const [h2] = await sql`SELECT habitada_por_propietario FROM vivienda WHERE id = ${t.data.house_id}`;
+  assert.equal(h2.is_owner_occupied, others[0].n === 0);
+
+  const bad = await api('PUT', `/residents/${t.data.id}`, { resident_type: 'visitante' });
+  assert.equal(bad.status, 400);
+  const del = await api('DELETE', `/residents/${t.data.id}/permanent`);
+  assert.equal(del.status, 200);
 });
 
 test('ciclos: validación de fechas, cierre y activación', async () => {

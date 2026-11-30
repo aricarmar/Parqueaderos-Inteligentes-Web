@@ -17,6 +17,8 @@ class ResidentsScreen extends StatefulWidget {
 
 class _ResidentsScreenState extends State<ResidentsScreen> {
   String _query = '';
+  // todos | deuda | propietario | arrendatario
+  String _filter = 'todos';
   Timer? _debounce;
   int _version = 0;
 
@@ -56,28 +58,80 @@ class _ResidentsScreenState extends State<ResidentsScreen> {
             },
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          child: Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('Todos'),
+                selected: _filter == 'todos',
+                onSelected: (_) => setState(() => _filter = 'todos'),
+              ),
+              ChoiceChip(
+                showCheckmark: false,
+                avatar: const Icon(Icons.money_off, size: 18, color: AppColors.red),
+                label: const Text('Con deuda'),
+                selected: _filter == 'deuda',
+                onSelected: (_) => setState(() => _filter = 'deuda'),
+              ),
+              ChoiceChip(
+                showCheckmark: false,
+                avatar: const Icon(Icons.home, size: 18, color: AppColors.blue),
+                label: const Text('Propietarios'),
+                selected: _filter == 'propietario',
+                onSelected: (_) => setState(() => _filter = 'propietario'),
+              ),
+              ChoiceChip(
+                showCheckmark: false,
+                avatar: const Icon(Icons.key, size: 18, color: AppColors.amber),
+                label: const Text('Arrendatarios'),
+                selected: _filter == 'arrendatario',
+                onSelected: (_) => setState(() => _filter = 'arrendatario'),
+              ),
+            ],
+          ),
+        ),
         Expanded(
           child: Loader<List<Map<String, dynamic>>>(
-            key: ValueKey('$_query#$_version'),
-            load: () async => asList(await session.api.get('/residents', query: {'q': _query})),
+            key: ValueKey('$_query#$_filter#$_version'),
+            load: () async => asList(await session.api.get('/residents', query: {
+              'q': _query,
+              if (_filter != 'todos') 'filter': _filter,
+            })),
             reloadOn: const {'assignments'},
             builder: (context, list, reload) {
-              if (list.isEmpty) return const EmptyView(message: 'No se encontraron residentes');
               return RefreshIndicator(
                 onRefresh: reload,
-                child: ListView.builder(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-                  itemCount: list.length,
-                  itemBuilder: (context, i) => _ResidentTile(
-                    r: list[i],
-                    onTap: () async {
-                      await Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => ResidentDetailScreen(residentId: asInt(list[i]['id'])),
-                      ));
-                      reload();
-                    },
-                  ),
-                ),
+                child: list.isEmpty
+                    // Se puede deslizar para actualizar también cuando la lista está vacía
+                    ? ListView(children: [
+                        EmptyView(
+                          message: _filter == 'deuda' && _query.isEmpty
+                              ? 'Ningún residente tiene deuda: todos están al día'
+                              : _filter == 'propietario' || _filter == 'arrendatario'
+                                  ? 'No hay ${_filter}s${_query.isEmpty ? '' : ' con «$_query»'}'
+                                  : _query.isEmpty
+                                      ? 'Aún no hay residentes. Toque «Agregar» para registrar el primero'
+                                      : 'No se encontraron residentes con «$_query»',
+                        ),
+                      ])
+                    : ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+                        itemCount: list.length,
+                        itemBuilder: (context, i) => _ResidentTile(
+                          r: list[i],
+                          onTap: () async {
+                            await Navigator.of(context).push(MaterialPageRoute(
+                              builder: (_) => ResidentDetailScreen(residentId: asInt(list[i]['id'])),
+                            ));
+                            reload();
+                          },
+                          onPaid: () async {
+                            if (await markPaid(context, list[i])) reload();
+                          },
+                        ),
+                      ),
               );
             },
           ),
@@ -87,11 +141,27 @@ class _ResidentsScreenState extends State<ResidentsScreen> {
   }
 }
 
+/// Confirma y deja la deuda del residente en 0 (la administración ya verificó el pago).
+Future<bool> markPaid(BuildContext context, Map<String, dynamic> r) async {
+  final ok = await confirm(
+    context,
+    'Marcar al día',
+    '¿Confirma que ${asStr(r['full_name'])} (Casa ${asStr(r['house'])}) pagó ${fmtMoney(r['debt'])}?\n\n'
+        'La deuda quedará en \$0, el residente recibirá un aviso y podrá participar en el próximo sorteo.',
+    ok: 'Marcar al día',
+  );
+  if (!ok || !context.mounted) return false;
+  final res = await runAction(context, () => session.api.post('/residents/${asInt(r['id'])}/paid', {}),
+      success: '${asStr(r['full_name'])} quedó al día');
+  return res != null;
+}
+
 class _ResidentTile extends StatelessWidget {
-  const _ResidentTile({required this.r, required this.onTap});
+  const _ResidentTile({required this.r, required this.onTap, required this.onPaid});
 
   final Map<String, dynamic> r;
   final VoidCallback onTap;
+  final VoidCallback onPaid;
 
   @override
   Widget build(BuildContext context) {
@@ -100,8 +170,16 @@ class _ResidentTile extends StatelessWidget {
     final inactive = asStr(r['status']) != 'activo';
     final current = r['current_assignment'] == null ? null : asMap(r['current_assignment']);
     final warnings = <Widget>[
+      residentTypePill(r['resident_type']),
       if (inactive) const Pill('Inactivo', color: AppColors.grey),
       if (debt > 0) Pill('Deuda ${fmtMoney(debt)}', color: AppColors.red),
+      if (debt > 0)
+        ActionChip(
+          visualDensity: VisualDensity.compact,
+          avatar: const Icon(Icons.check_circle_outline, size: 18, color: AppColors.green),
+          label: const Text('Marcar al día'),
+          onPressed: onPaid,
+        ),
       if (vehicles.isEmpty) const Pill('Sin vehículo', color: AppColors.amber),
       if (current != null) Pill('Celda ${asStr(current['spot_code'])}', color: AppColors.green),
     ];
@@ -128,7 +206,12 @@ class _ResidentTile extends StatelessWidget {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text('${asStr(r['document_type'])} ${asStr(r['document_number'])}'),
-              for (final v in vehicles) PlateBadge(asStr(v['plate'])),
+              for (final v in vehicles) ...[
+                PlateBadge(asStr(v['plate'])),
+                if ('${asStr(v['brand'])} ${asStr(v['color'])}'.trim().isNotEmpty)
+                  Text('${asStr(v['brand'])} ${asStr(v['color'])}'.trim(),
+                      style: const TextStyle(fontSize: 12, color: AppColors.muted)),
+              ],
               ...warnings,
             ],
           ),
@@ -193,6 +276,7 @@ class _ResidentDetailScreenState extends State<ResidentDetailScreen> {
                     runSpacing: 12,
                     children: [
                       _info('Estado', asStr(r['status'])),
+                      _info('Vive en la casa como', residentTypeLabel(r['resident_type'])),
                       _info('Teléfono', asStr(r['phone'], '—')),
                       _info('Correo', asStr(r['email'], '—')),
                       _info('Deuda administración', fmtMoney(r['debt'])),
@@ -432,6 +516,7 @@ Future<Map<String, dynamic>?> showResidentForm(BuildContext context, {Map<String
   final username = TextEditingController();
   final password = TextEditingController(text: 'residente123');
   String docType = asStr(existing?['document_type'], 'CC');
+  String residentType = asStr(existing?['resident_type'], 'propietario');
   String vehicleType = 'carro';
   String status = asStr(existing?['status'], 'activo');
   int score = asInt(existing?['admin_score']);
@@ -477,6 +562,18 @@ Future<Map<String, dynamic>?> showResidentForm(BuildContext context, {Map<String
                   controller: house,
                   keyboardType: TextInputType.number,
                   decoration: inputDeco('Número de casa *', hint: '150', helper: 'Del 1 al 300'),
+                ),
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'propietario', icon: Icon(Icons.home), label: Text('Propietario')),
+                      ButtonSegment(value: 'arrendatario', icon: Icon(Icons.key), label: Text('Arrendatario')),
+                    ],
+                    selected: {residentType},
+                    onSelectionChanged: (s) => setState(() => residentType = s.first),
+                  ),
                 ),
                 const SizedBox(height: 10),
                 Row(
@@ -605,6 +702,7 @@ Future<Map<String, dynamic>?> showResidentForm(BuildContext context, {Map<String
                 'debt': double.tryParse(debt.text.replaceAll('.', '').replaceAll(',', '.')) ?? 0,
                 'admin_score': score,
                 'has_disability': disability,
+                'resident_type': residentType,
                 if (!isNew) 'status': status,
                 if (isNew && hasVehicle && plate.text.trim().isNotEmpty)
                   'vehicle': {'plate': normalizePlate(plate.text), 'type': vehicleType},
@@ -689,9 +787,18 @@ class _ResidentPickerState extends State<_ResidentPicker> {
                       ListTile(
                         title: Text(asStr(r['full_name'])),
                         subtitle: Text('Casa ${asStr(r['house'])} · '
-                            '${asList(r['vehicles']).map((v) => asStr(v['plate'])).join(', ')}'
-                            '${asDouble(r['debt']) > 0 ? ' · con deuda' : ''}'
-                            '${r['current_assignment'] != null ? ' · ya tiene celda' : ''}'),
+                            '${asList(r['vehicles']).map((v) => asStr(v['plate'])).join(', ')}'),
+                        // Avisos visibles antes de elegir: deuda (rojo) y celda ya asignada (amarillo)
+                        trailing: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            if (asDouble(r['debt']) > 0) Pill('Debe ${fmtMoney(r['debt'])}', color: AppColors.red),
+                            if (asDouble(r['debt']) > 0 && r['current_assignment'] != null) const SizedBox(height: 4),
+                            if (r['current_assignment'] != null) const Pill('Ya tiene celda', color: AppColors.amber),
+                          ],
+                        ),
                         enabled: asList(r['vehicles']).isNotEmpty,
                         onTap: () => Navigator.pop(context, r),
                       ),
@@ -706,3 +813,10 @@ class _ResidentPickerState extends State<_ResidentPicker> {
     );
   }
 }
+
+/// Propietario o arrendatario (inquilino) de la casa.
+String residentTypeLabel(dynamic type) => asStr(type) == 'arrendatario' ? 'Arrendatario' : 'Propietario';
+
+Widget residentTypePill(dynamic type) => asStr(type) == 'arrendatario'
+    ? const Pill('Arrendatario', color: AppColors.amber)
+    : const Pill('Propietario', color: AppColors.blue);

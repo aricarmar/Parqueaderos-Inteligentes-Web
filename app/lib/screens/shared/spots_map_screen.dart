@@ -35,11 +35,14 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
           counts[st] = (counts[st] ?? 0) + 1;
         }
         final q = normalizePlate(_query);
+        // «casa 150», «Casa 150» o «150» buscan la casa 150
+        final house = _query.trim().toLowerCase().replaceFirst(RegExp(r'^casa\s*'), '');
         final visible = spots.where((s) {
           if (_filter != 'todas' && asStr(s['state']) != _filter) return false;
           if (q.isEmpty) return true;
           return asStr(s['code']).contains(q) ||
               asStr(s['plate']).contains(q) ||
+              (house.isNotEmpty && asStr(s['house']).toLowerCase() == house) ||
               normalizePlate(asStr(s['resident_name'])).contains(q);
         }).toList();
         final List<Map<String, dynamic>> mine =
@@ -99,7 +102,12 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       for (final f in const ['todas', 'libre', 'asignada', 'ocupada', 'inactiva'])
+                        // El punto de color de cada filtro sirve de leyenda del mapa
                         ChoiceChip(
+                          showCheckmark: f == 'todas',
+                          avatar: f == 'todas'
+                              ? null
+                              : CircleAvatar(radius: 7, backgroundColor: SpotStyle.of(f).color),
                           label: Text(f == 'todas'
                               ? 'Todas (${spots.length})'
                               : '${SpotStyle.of(f).label} (${counts[f] ?? 0})'),
@@ -108,9 +116,9 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
                         ),
                       if (!user.isResident)
                         SizedBox(
-                          width: 220,
+                          width: 280,
                           child: TextField(
-                            decoration: inputDeco('Buscar celda, placa o nombre', icon: Icons.search),
+                            decoration: inputDeco('Buscar celda, placa, casa o nombre', icon: Icons.search),
                             onChanged: (v) => setState(() => _query = v),
                           ),
                         ),
@@ -137,7 +145,7 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
                 ),
               ),
               if (visible.isEmpty)
-                const SliverToBoxAdapter(child: EmptyView(message: 'No hay celdas con ese filtro')),
+                const SliverToBoxAdapter(child: EmptyView(message: 'No hay celdas con ese filtro o búsqueda. Toque «Todas» o borre la búsqueda.')),
             ],
           ),
         );
@@ -176,6 +184,15 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
                 Text('Casa ${asStr(s['house'])}', style: const TextStyle(color: AppColors.muted)),
                 const SizedBox(height: 8),
                 if (s['plate'] != null) PlateBadge(asStr(s['plate'])),
+                if (asDouble(s['resident_debt']) > 0) ...[
+                  const SizedBox(height: 8),
+                  Pill('Debe ${fmtMoney(s['resident_debt'])}', color: AppColors.red),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Conserva la celda hasta el fin del ciclo. Si el reglamento lo exige, use Cancelar asignación.',
+                    style: TextStyle(color: AppColors.muted, fontSize: 12),
+                  ),
+                ],
               ] else
                 const Text('Sin asignación en el ciclo actual'),
               if (user.isAdmin) ...[
@@ -233,8 +250,8 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
                         reload();
                       },
                     ),
-                    // Solo se ofrece en celdas sin asignación y desocupadas; la API además
-                    // rechaza las que tienen historial (esas se deben desactivar).
+                    // Solo se ofrece en celdas sin asignación vigente y desocupadas. Si la celda
+                    // tiene historial, la API lo avisa y se pide una confirmación más fuerte.
                     if (s['assignment_id'] == null && !asBool(s['is_occupied']))
                       OutlinedButton.icon(
                         style: OutlinedButton.styleFrom(foregroundColor: AppColors.red),
@@ -245,14 +262,11 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
                           if (await confirm(
                               context,
                               'Eliminar celda',
-                              '¿Eliminar la celda ${asStr(s['code'])}? Esta acción no se puede deshacer.\n\n'
-                                  'Solo se eliminan celdas que nunca se han usado. Si la celda tiene historial '
-                                  '(asignaciones o entradas), desactívela en su lugar.',
+                              '¿Eliminar la celda ${asStr(s['code'])}? Esta acción no se puede deshacer.',
                               danger: true,
                               ok: 'Eliminar')) {
                             if (!context.mounted) return;
-                            await runAction(context, () => session.api.delete('/spots/${asInt(s['id'])}'),
-                                success: 'Celda ${asStr(s['code'])} eliminada');
+                            await _deleteSpot(context, s);
                             reload();
                           }
                         },
@@ -265,6 +279,70 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
         ),
       ),
     );
+  }
+
+  /// Elimina una celda. Si tiene historial (asignaciones o entradas anteriores), la API lo
+  /// avisa y se pide escribir el código de la celda para borrarla junto con ese historial.
+  Future<void> _deleteSpot(BuildContext context, Map<String, dynamic> spot) async {
+    final code = asStr(spot['code']);
+    final path = '/spots/${asInt(spot['id'])}';
+    try {
+      await session.api.delete(path);
+      if (context.mounted) showSnack(context, 'Celda $code eliminada');
+    } on ApiException catch (e) {
+      if (!context.mounted) return;
+      final details = e.details;
+      if (e.status == 409 && details is Map && details['code'] == 'tiene_historial') {
+        if (!await _confirmHistoryDelete(context, code, e.message) || !context.mounted) return;
+        await runAction(context, () => session.api.delete('$path?force=1'),
+            success: 'Celda $code eliminada con su historial');
+      } else {
+        showSnack(context, e.message, error: true);
+      }
+    }
+  }
+
+  /// Confirmación fuerte: hay que escribir el código de la celda para poder borrarla.
+  Future<bool> _confirmHistoryDelete(BuildContext context, String code, String message) async {
+    final typed = TextEditingController();
+    final r = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          icon: const Icon(Icons.delete_forever, color: AppColors.red, size: 40),
+          title: Text('¿Eliminar $code con su historial?'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(message),
+                const SizedBox(height: 12),
+                Text('Para confirmar, escriba $code:'),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: typed,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: inputDeco('Código de la celda', hint: code),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: AppColors.red),
+              onPressed: typed.text.trim().toUpperCase() == code.toUpperCase() ? () => Navigator.pop(ctx, true) : null,
+              child: const Text('Eliminar definitivamente'),
+            ),
+          ],
+        ),
+      ),
+    );
+    return r ?? false;
   }
 
   Future<void> _manualAssign(BuildContext context, Map<String, dynamic> spot) async {
@@ -291,8 +369,9 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
     } on ApiException catch (e) {
       if (!context.mounted) return;
       final details = e.details;
-      if (e.status == 409 && details is Map && details['code'] == 'ciclo_anterior') {
-        // Usó el parqueadero en el ciclo anterior: solo se asigna como excepción, con motivo
+      if (e.status == 409 && details is Map && (details['code'] == 'requiere_excepcion' || details['code'] == 'ciclo_anterior')) {
+        // No cumple las reglas del sorteo (deuda, cuenta bloqueada o usó el ciclo anterior):
+        // solo se asigna como excepción, con motivo
         final reason = await _exceptionReason(context, e.message);
         if (reason == null || !context.mounted) return;
         await runAction(context, () => session.api.post('/assignments', {...body, 'force': true, 'reason': reason}),
@@ -303,7 +382,7 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
     }
   }
 
-  /// Pide el motivo de una excepción a la regla del ciclo anterior. Devuelve null si se cancela.
+  /// Pide el motivo de una excepción a las reglas del sorteo. Devuelve null si se cancela.
   Future<String?> _exceptionReason(BuildContext context, String message) async {
     final reason = TextEditingController();
     return showDialog<String>(
@@ -311,7 +390,7 @@ class _SpotsMapScreenState extends State<SpotsMapScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) => AlertDialog(
           icon: const Icon(Icons.warning_amber_rounded, color: AppColors.amber, size: 40),
-          title: const Text('Usó el parqueadero en el ciclo anterior'),
+          title: const Text('No cumple las reglas del sorteo'),
           content: SizedBox(
             width: 380,
             child: Column(
@@ -487,8 +566,11 @@ class _SpotTileState extends State<_SpotTile> {
     final Color textColor = dark ? Colors.white.withAlpha(230) : AppColors.text;
     final Color borderColor = mine ? AppColors.blueLight : style.color;
     final plate = spot['plate'] != null ? asStr(spot['plate']) : null;
+    // Solo la administración recibe la deuda de quien tiene la celda
+    final debt = asDouble(spot['resident_debt']);
     final tip = '${asStr(spot['code'])} · ${style.label}${plate != null ? ' · $plate' : ''}'
-        '${asBool(spot['is_disabled_spot']) ? ' · Discapacidad' : ''}';
+        '${asBool(spot['is_disabled_spot']) ? ' · Discapacidad' : ''}'
+        '${debt > 0 ? ' · Debe ${fmtMoney(debt)}' : ''}';
     final radius = BorderRadius.circular(AppRadius.tile);
 
     return Tooltip(
@@ -531,6 +613,12 @@ class _SpotTileState extends State<_SpotTile> {
                           Padding(
                             padding: const EdgeInsets.only(left: 2),
                             child: Icon(Icons.accessible, size: 16, color: dark ? AppColors.blueLight : AppColors.blue),
+                          ),
+                        // Quien tiene la celda entró en deuda
+                        if (debt > 0)
+                          const Padding(
+                            padding: EdgeInsets.only(left: 2),
+                            child: Icon(Icons.money_off, size: 16, color: AppColors.red),
                           ),
                       ],
                     ),

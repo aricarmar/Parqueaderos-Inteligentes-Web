@@ -52,6 +52,10 @@ async function registerMovement({ plate: rawPlate, type, userId, source = 'manua
         reason = 'El residente no tiene parqueadero asignado en el ciclo actual';
       } else if (info.inside) {
         throw new HttpError(409, `El vehículo ${plate} ya tiene una entrada registrada (celda ${info.assignment.spot_code})`);
+      } else if (info.assignment.is_occupied) {
+        // La celda es de la casa: si ya hay otro vehículo de la misma casa adentro, no cabe un segundo
+        authorized = false;
+        reason = `La celda ${info.assignment.spot_code} ya está ocupada por otro vehículo de la casa`;
       } else {
         spotId = info.assignment.parking_spot_id;
         await tx`UPDATE celda SET ocupada = TRUE WHERE id = ${spotId}`;
@@ -107,7 +111,7 @@ export default function movementRoutes(r) {
   r.get('/movements/check/:plate', STAFF, async (ctx) => {
     const plate = normalizePlate(ctx.params.plate);
     const info = await lookupPlate(plate);
-    return { ...info, can_enter: !!(info.vehicle && info.assignment && !info.inside) };
+    return { ...info, can_enter: !!(info.vehicle && info.assignment && !info.inside && !info.assignment.is_occupied) };
   });
 
   r.post('/movements', STAFF, async (ctx) => {
@@ -132,6 +136,14 @@ export default function movementRoutes(r) {
     const q = ctx.query;
     const plate = normalizePlate(q.plate);
     const limit = Math.min(Number(q.limit) || 200, 2000);
+    // Filtro Autorizados / Rechazados: se convierte a booleano aquí y solo se agrega si se pidió,
+    // para no depender de cómo el servidor de base de datos interpreta el texto 'true' / 'false'
+    const auth = ['true', '1', 'si', 'sí'].includes(String(q.authorized).toLowerCase())
+      ? true
+      : ['false', '0', 'no'].includes(String(q.authorized).toLowerCase())
+        ? false
+        : null;
+    const authFilter = auth === null ? sql`` : auth ? sql`AND m.autorizado IS TRUE` : sql`AND m.autorizado IS FALSE`;
     return sql`
       SELECT m.*, s.codigo AS spot_code, ua.usuario AS recorded_by_username,
              r.nombre_completo AS resident_name
@@ -143,7 +155,7 @@ export default function movementRoutes(r) {
       WHERE (${plate} = '' OR m.placa LIKE ${'%' + plate + '%'})
         AND (${q.from || null}::date IS NULL OR m.registrado_en >= ${q.from || null}::date)
         AND (${q.to || null}::date IS NULL OR m.registrado_en < ${q.to || null}::date + 1)
-        AND (${q.authorized ?? null}::boolean IS NULL OR m.autorizado = ${q.authorized ?? null}::boolean)
+        ${authFilter}
       ORDER BY m.registrado_en DESC, m.id DESC
       LIMIT ${limit}`;
   });

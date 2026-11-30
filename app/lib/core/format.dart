@@ -44,7 +44,44 @@ DateTime? parseDate(dynamic v) {
   return DateTime.tryParse(s)?.toLocal();
 }
 
+/// Cuenta regresiva hasta una fecha: «Es hoy», «Falta 1 día», «Faltan 5 días».
+/// Devuelve null si la fecha ya pasó o no es válida.
+String? countdown(dynamic v, [DateTime? now]) {
+  final d = parseDate(v);
+  if (d == null) return null;
+  final n = now ?? DateTime.now();
+  final hours = DateTime(d.year, d.month, d.day).difference(DateTime(n.year, n.month, n.day)).inHours;
+  final days = (hours / 24).round();
+  if (days < 0) return null;
+  if (days == 0) return 'Es hoy';
+  if (days == 1) return 'Falta 1 día';
+  return 'Faltan $days días';
+}
+
 String two(int n) => n.toString().padLeft(2, '0');
+
+/// Último ingreso de un usuario: «Nunca ha ingresado», «hace un momento», «hace 5 min»,
+/// «hace 3 h», «ayer a las 19:30» o «25/11/2026 a las 19:30».
+String lastLogin(dynamic v, [DateTime? now]) {
+  final d = parseDate(v);
+  if (d == null) return 'Nunca ha ingresado';
+  final n = now ?? DateTime.now();
+  final diff = n.difference(d);
+  final String when;
+  if (diff.inMinutes < 1) {
+    when = 'hace un momento';
+  } else if (diff.inMinutes < 60) {
+    when = 'hace ${diff.inMinutes} min';
+  } else if (diff.inHours < 24 && d.day == n.day) {
+    when = 'hace ${diff.inHours} h';
+  } else {
+    final days = DateTime(n.year, n.month, n.day).difference(DateTime(d.year, d.month, d.day)).inDays;
+    when = days == 1
+        ? 'ayer a las ${two(d.hour)}:${two(d.minute)}'
+        : '${two(d.day)}/${two(d.month)}/${d.year} a las ${two(d.hour)}:${two(d.minute)}';
+  }
+  return 'Último ingreso: $when';
+}
 
 /// 2026-04-29 -> "29/04/2026"
 String fmtDate(dynamic v) {

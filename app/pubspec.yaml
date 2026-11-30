@@ -16,6 +16,7 @@ dependencies:
   share_plus: ^13.0.0
   web_socket_channel: ^3.0.1
   web: ^1.1.0
+  audioplayers: ^6.1.0
 
 dev_dependencies:
   flutter_test:
@@ -26,3 +27,5 @@ flutter:
   assets:
     - assets/logo.png
     - assets/logo_full.png
+    - assets/sounds/ingreso_rechazado.wav
+    - assets/sounds/ingreso_autorizado.wav

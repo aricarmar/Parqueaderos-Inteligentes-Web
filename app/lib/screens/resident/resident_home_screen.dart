@@ -54,6 +54,7 @@ class ResidentHomeScreen extends StatelessWidget {
                       const SizedBox(height: 16),
                       _row('ESTADO', asStr(r['status']) == 'activo' ? 'RESIDENTE' : 'INACTIVO'),
                       _row('CASA', asStr(r['house'])),
+                      _row('TIPO', asStr(r['resident_type']) == 'arrendatario' ? 'ARRENDATARIO' : 'PROPIETARIO'),
                       _row('TURNO', turn,
                           valueColor: turn == 'ACTIVO'
                               ? AppColors.green
@@ -123,7 +124,9 @@ class ResidentHomeScreen extends StatelessWidget {
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                '${fmtLongDate(d['next_draw_date'])}${left == null ? '' : ' · $left'}',
+                                '${fmtLongDate(d['next_draw_date'])}'
+                                '${asBool(d['next_draw_auto']) ? ' a las ${fmtHour(d['next_draw_time'])}' : ''}'
+                                '${left == null ? '' : ' · $left'}',
                                 style: const TextStyle(fontWeight: FontWeight.w700),
                               ),
                             ),

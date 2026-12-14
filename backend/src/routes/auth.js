@@ -13,7 +13,23 @@ const publicUser = (u) => ({
   role: u.role,
   resident_id: u.resident_id,
   must_change_password: u.must_change_password,
+  privacy_accepted_at: u.privacy_accepted_at ?? null,
 });
+
+/**
+ * Ingreso anterior al de la sesión actual (lo que bancos y correos muestran como
+ * «su último acceso fue…»). Se toma de la auditoría: el inicio de sesión más reciente
+ * es el de esta sesión, así que se devuelve el que va antes. null si es el primero.
+ */
+async function previousLogin(userId) {
+  const [row] = await sql`
+    SELECT realizado_en FROM auditoria
+    WHERE cuenta_usuario_id = ${userId} AND accion = 'login'
+    ORDER BY realizado_en DESC OFFSET 1 LIMIT 1`;
+  return row?.performed_at ?? null;
+}
+
+const userWithPrevious = async (u) => ({ ...publicUser(u), previous_login_at: await previousLogin(u.id) });
 
 export default function authRoutes(r) {
   r.post('/auth/login', async (ctx) => {
@@ -45,10 +61,20 @@ export default function authRoutes(r) {
     await sql`UPDATE cuenta_usuario SET intentos_fallidos = 0, ultimo_ingreso_en = now() WHERE id = ${u.id}`;
     await audit(null, u.id, 'login', 'cuenta_usuario', u.id);
     await runCheck(checkNightAdminLogin(u));
-    return { token: signToken({ sub: u.id, role: u.role }), user: publicUser(u) };
+    return { token: signToken({ sub: u.id, role: u.role }), user: await userWithPrevious(u) };
   });
 
-  r.get('/auth/me', ANY, async (ctx) => ({ user: publicUser(ctx.user) }));
+  r.get('/auth/me', ANY, async (ctx) => ({ user: await userWithPrevious(ctx.user) }));
+
+  // Aviso de privacidad (Ley 1581 de 2012): se guarda la fecha en que el usuario lo aceptó,
+  // como prueba de la autorización, y queda en la auditoría
+  r.post('/auth/privacy/accept', ANY, async (ctx) => {
+    const [u] = await sql`
+      UPDATE cuenta_usuario SET privacidad_aceptada_en = COALESCE(privacidad_aceptada_en, now())
+      WHERE id = ${ctx.user.id} RETURNING *`;
+    await audit(null, ctx.user.id, 'aceptar_privacidad', 'cuenta_usuario', ctx.user.id);
+    return { user: await userWithPrevious(u) };
+  });
 
   r.post('/auth/change-password', ANY, async (ctx) => {
     required(ctx.body, ['current_password', 'new_password']);

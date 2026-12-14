@@ -46,6 +46,7 @@ export default function miscRoutes(r) {
         id: res.id,
         full_name: res.full_name,
         house: res.house,
+        resident_type: res.resident_type,
         document_number: res.document_number,
         phone: res.phone,
         email: res.email,
@@ -59,6 +60,8 @@ export default function miscRoutes(r) {
       active_cycle: active || null,
       next_cycle: next || null,
       next_draw_date: next?.draw_date || null,
+      next_draw_time: next?.draw_date ? String(next.draw_time ?? '08:00').slice(0, 5) : null,
+      next_draw_auto: Boolean(next?.auto_draw),
       priority,
       history,
     };

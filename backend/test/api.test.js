@@ -457,6 +457,7 @@ test('vista del residente', async () => {
   assert.equal(me.data.resident.full_name, 'Mauricio Salazar');
   assert.ok(['ACTIVO', 'INACTIVO', 'PRÓXIMO'].includes(me.data.turn_status));
   assert.ok(me.data.vehicles.length >= 1);
+  assert.ok(['propietario', 'arrendatario'].includes(me.data.resident.resident_type));
 });
 
 test('reportes JSON y CSV, auditoría, dashboard y respaldo', async () => {
@@ -465,6 +466,10 @@ test('reportes JSON y CSV, auditoría, dashboard y respaldo', async () => {
     assert.equal(r.status, 200, `${t}: ${JSON.stringify(r.data)}`);
     assert.ok(Array.isArray(r.data.rows));
   }
+  // El historial de asignaciones dice si cada residente es propietario o arrendatario
+  const asig = await api('GET', '/reports/asignaciones');
+  assert.ok(asig.data.columns.some((c) => c.key === 'resident_type'));
+  assert.ok(asig.data.rows.every((row) => ['Propietario', 'Arrendatario'].includes(row.resident_type)));
   const csv = await api('GET', '/reports/movimientos?format=csv');
   assert.equal(typeof csv.data, 'string');
   assert.ok(csv.data.includes('Placa'));
@@ -535,6 +540,36 @@ test('reportes JSON y CSV, auditoría, dashboard y respaldo', async () => {
   process.env.EMAIL_ADMINS = prevAdmins;
   const [errRow] = await sql`SELECT error FROM respaldo WHERE id = ${noMail.data.id}`;
   assert.match(errRow.error, /No se envió por correo: Falta configurar EMAIL_ADMINS/);
+});
+
+test('aviso de privacidad: se acepta una vez y queda la prueba', async () => {
+  const me = await api('GET', '/auth/me', null, 'guarda');
+  assert.equal(me.status, 200);
+  assert.ok('privacy_accepted_at' in me.data.user);
+  const acc = await api('POST', '/auth/privacy/accept', {}, 'guarda');
+  assert.equal(acc.status, 200, JSON.stringify(acc.data));
+  assert.ok(acc.data.user.privacy_accepted_at);
+  // Aceptar otra vez no cambia la fecha original
+  const again = await api('POST', '/auth/privacy/accept', {}, 'guarda');
+  assert.equal(new Date(again.data.user.privacy_accepted_at).getTime(), new Date(acc.data.user.privacy_accepted_at).getTime());
+  const aud = await sql`SELECT count(*)::int AS n FROM auditoria WHERE accion = 'aceptar_privacidad'`;
+  assert.ok(aud[0].n >= 2);
+  const sinToken = await fetch(`${base}/auth/privacy/accept`, { method: 'POST' });
+  assert.equal(sinToken.status, 401);
+});
+
+test('auth: ingreso anterior al de la sesión actual', async () => {
+  const login = () => fetch(`${base}/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'guarda', password: 'guarda123' }),
+  }).then((r) => r.json());
+  await sql`DELETE FROM auditoria WHERE accion = 'login' AND cuenta_usuario_id = (SELECT id FROM cuenta_usuario WHERE usuario = 'guarda')`;
+  const first = await login();
+  assert.equal(first.user.previous_login_at, null);
+  const second = await login();
+  assert.ok(second.user.previous_login_at);
+  const me = await fetch(`${base}/auth/me`, { headers: { Authorization: `Bearer ${second.token}` } }).then((r) => r.json());
+  assert.equal(new Date(me.user.previous_login_at).getTime(), new Date(second.user.previous_login_at).getTime());
 });
 
 test('residentes: propietario o arrendatario', async () => {
@@ -613,6 +648,40 @@ test('sorteo automático en la fecha programada (una sola vez)', async () => {
 
   const aud = await api('GET', '/audit?action=sorteo_automatico');
   assert.ok(aud.data.some((a) => a.entity_id === auto.data.id));
+});
+
+test('sorteo automático a la hora elegida y aviso si se reprograma', async () => {
+  // Fecha de hoy en Colombia (la hora del sorteo es hora de Colombia)
+  const hoy = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+  const c = await api('POST', '/cycles', {
+    name: 'Hora 2031', start_date: '2031-01-01', end_date: '2031-04-01', draw_date: hoy, draw_time: '23:59', auto_draw: true,
+  });
+  assert.equal(c.status, 201, JSON.stringify(c.data));
+  assert.equal(String(c.data.draw_time).slice(0, 5), '23:59');
+  const [aviso] = await sql`SELECT cuerpo FROM notificacion WHERE titulo = 'Nuevo sorteo programado' ORDER BY id DESC LIMIT 1`;
+  assert.match(aviso.body, /el \d{2}\/\d{2}\/\d{4} a las 11:59 p\. m\. Recuerde/);
+
+  // Todavía no es la hora: no se sortea
+  const antes = await api('POST', '/cycles/draws/run-scheduled', {});
+  assert.ok(!antes.data.done.some((d) => d.cycle_id === c.data.id));
+
+  // Se adelanta a las 00:00 de hoy: ya pasó la hora, así que se sortea; y los residentes reciben el aviso
+  const p = await api('PATCH', `/cycles/${c.data.id}`, { draw_time: '00:00' });
+  assert.equal(p.status, 200, JSON.stringify(p.data));
+  const [re] = await sql`SELECT cuerpo FROM notificacion WHERE titulo = 'Sorteo reprogramado' ORDER BY id DESC LIMIT 1`;
+  assert.match(re.body, /a las 12:00 a\. m\. Recuerde/);
+  assert.ok(!re.body.includes('m..'), 'sin doble punto');
+  const ahora = await api('POST', '/cycles/draws/run-scheduled', {});
+  assert.ok(ahora.data.done.some((d) => d.cycle_id === c.data.id));
+
+  // Validaciones: hora inválida y sorteo después del inicio del ciclo
+  const mala = await api('POST', '/cycles', { name: 'X', start_date: '2031-06-01', end_date: '2031-09-01', draw_date: '2031-05-20', draw_time: '25:00' });
+  assert.equal(mala.status, 400);
+  const tarde = await api('POST', '/cycles', { name: 'X', start_date: '2031-06-01', end_date: '2031-09-01', draw_date: '2031-06-10' });
+  assert.equal(tarde.status, 400);
+  // Sin hora queda a las 8:00 a. m., como antes
+  const def = await api('POST', '/cycles', { name: 'Def 2031', start_date: '2031-06-01', end_date: '2031-09-01', draw_date: '2031-05-25' });
+  assert.equal(String(def.data.draw_time).slice(0, 5), '08:00');
 });
 
 test('WebSocket en tiempo real recibe eventos', { skip: typeof WebSocket === 'undefined' && 'requiere Node 22+' }, async () => {

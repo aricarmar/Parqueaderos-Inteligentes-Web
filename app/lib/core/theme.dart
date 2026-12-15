@@ -169,6 +169,82 @@ class ThemeController extends ValueNotifier<ThemeMode> {
 
 final themeController = ThemeController();
 
+/// Tamaño de letra de toda la app: pequeña, mediana, grande o muy grande. Se guarda en el dispositivo.
+class FontSizeController extends ValueNotifier<int> {
+  FontSizeController() : super(normal);
+
+  static const _key = 'tamano_letra';
+
+  static const labels = ['Pequeña', 'Mediana', 'Grande', 'Muy grande'];
+
+  /// Cuánto cambia la letra en cada tamaño (se aplica sobre el tamaño que ya tenga el dispositivo).
+  static const factors = [0.9, 1.0, 1.2, 1.4];
+
+  /// Mediana: el tamaño normal.
+  static const normal = 1;
+
+  static double factorFor(int size) => factors[size.clamp(0, factors.length - 1)];
+
+  Future<void> load() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      value = (prefs.getInt(_key) ?? normal).clamp(0, factors.length - 1);
+    } catch (_) {
+      value = normal;
+    }
+  }
+
+  Future<void> set(int size) async {
+    value = size.clamp(0, factors.length - 1);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_key, value);
+    } catch (_) {}
+  }
+}
+
+final fontController = FontSizeController();
+
+/// Botón «A+»: abre la lista de tamaños de letra (pequeña, mediana, grande o muy grande).
+class FontSizeButton extends StatelessWidget {
+  const FontSizeButton({super.key, this.color});
+
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: fontController,
+      builder: (context, size, _) {
+        final c = color ?? IconTheme.of(context).color;
+        return PopupMenuButton<int>(
+          tooltip: 'Tamaño de letra',
+          initialValue: size,
+          onSelected: fontController.set,
+          // Tamaño fijo para que el botón no cambie con la letra
+          icon: Text(
+            'A+',
+            textScaler: TextScaler.noScaling,
+            style: TextStyle(color: c, fontSize: 18, fontWeight: FontWeight.w800),
+          ),
+          itemBuilder: (context) => [
+            for (var i = 0; i < FontSizeController.labels.length; i++)
+              CheckedPopupMenuItem<int>(
+                value: i,
+                checked: i == size,
+                // Cada opción se ve en su propio tamaño
+                child: Text(
+                  FontSizeController.labels[i],
+                  textScaler: TextScaler.linear(FontSizeController.factors[i]),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
 /// Botón de sol / luna para cambiar entre modo claro y oscuro.
 class ThemeToggleButton extends StatelessWidget {
   const ThemeToggleButton({super.key, this.color});

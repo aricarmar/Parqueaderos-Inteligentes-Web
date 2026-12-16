@@ -501,6 +501,8 @@ test('reportes JSON y CSV, auditoría, dashboard y respaldo', async () => {
   assert.equal(b.status, 201);
   assert.equal(b.data.status, 'ok');
   const dl = await fetch(`${base}/backups/${b.data.id}/download`, { headers: { Authorization: `Bearer ${tokens.admin}` } });
+  // Llega como archivo: la app lo guarda sin confundirlo con un error de la API
+  assert.equal(dl.headers.get('content-type'), 'application/octet-stream');
   const json = await dl.json();
   assert.ok(json.tables.residente.length >= 300);
 
@@ -794,4 +796,46 @@ test('lista de revisión: puntos listos, por revisar y que faltan', async () => 
   for (const i of items.filter((x) => x.status !== 'ok' && x.id !== 'correo')) assert.ok(i.section, `${i.id} sin sección`);
   // Solo la administración puede verla
   assert.equal((await api('GET', '/checklist', null, 'guarda')).status, 403);
+});
+
+test('restaurar un respaldo en otra base deja los mismos datos', async () => {
+  const postgres = (await import('postgres')).default;
+  const { readFile } = await import('node:fs/promises');
+  const { BACKUP_TABLES } = await import('../src/services/backup.js');
+  const { restoreInto, readBackupBuffer } = await import('../scripts/restaurar.js');
+  const { zipOne } = await import('../src/services/zip.js');
+  // Un respaldo igual al que genera el sistema, pasado por el .zip del correo
+  const backup = { generated_at: new Date().toISOString(), version: 2, tables: {} };
+  for (const t of BACKUP_TABLES) {
+    backup.tables[t] = (await sql`SELECT row_to_json(x) AS fila FROM ${sql(t)} x ORDER BY x.id`).map((r) => r.fila);
+  }
+  const leido = readBackupBuffer(zipOne('respaldo.json', Buffer.from(JSON.stringify(backup))), 'respaldo.zip');
+  // Base nueva y vacía, con el mismo esquema
+  const url = new URL(process.env.DATABASE_URL);
+  const nombre = `${url.pathname.slice(1)}_restaurar`;
+  const adminUrl = new URL(url); adminUrl.pathname = '/postgres';
+  const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+  await admin.unsafe(`DROP DATABASE IF EXISTS "${nombre}"`);
+  await admin.unsafe(`CREATE DATABASE "${nombre}"`);
+  const destUrl = new URL(url); destUrl.pathname = `/${nombre}`;
+  const dest = postgres(destUrl.toString(), { max: 1, onnotice: () => {} });
+  try {
+    await dest.unsafe(await readFile(path.join(root, 'db', 'schema.sql'), 'utf8'));
+    const result = await restoreInto(dest, leido);
+    for (const r of result) assert.equal(r.restored, r.backup, `tabla ${r.table}`);
+    // Mismo contenido, fila por fila
+    for (const t of BACKUP_TABLES) {
+      const q = `SELECT md5(coalesce(string_agg(row_to_json(x)::text, '|' ORDER BY x.id), '')) AS h FROM "${t}" x`;
+      const [a] = await sql.unsafe(q);
+      const [b] = await dest.unsafe(q);
+      assert.equal(b.h, a.h, `contenido de ${t}`);
+    }
+    // Los consecutivos siguen después del último id: se puede crear una vivienda nueva
+    const [v] = await dest`INSERT INTO vivienda (numero) VALUES ('9999') RETURNING id`;
+    assert.ok(v.id > Math.max(0, ...backup.tables.vivienda.map((x) => x.id)));
+  } finally {
+    await dest.end();
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${nombre}"`);
+    await admin.end();
+  }
 });

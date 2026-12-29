@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show HitTestResult;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -23,6 +24,107 @@ bool refreshKeyHandler(KeyEvent e) {
     return true;
   }
   return false;
+}
+
+/// Flechas arriba y abajo (y Re Pág / Av Pág) desplazan la pantalla que se está viendo,
+/// como la barra de desplazamiento, sin mover la selección del menú de la izquierda.
+/// En un campo de texto las flechas siguen moviendo el cursor.
+///
+/// Funciona en dos partes: [ArrowScrollAction] y [PageScrollAction] reemplazan lo que hacen
+/// las flechas cuando algún elemento de la pantalla tiene el foco (se registran en main.dart),
+/// y [scrollKeyHandler] cubre el caso en que nada tiene el foco.
+bool scrollKeyHandler(KeyEvent e) {
+  if (e is! KeyDownEvent && e is! KeyRepeatEvent) return false;
+  // Si algo tiene el foco, la tecla llega a las acciones de abajo; aquí no se hace nada para no repetir
+  final focus = FocusManager.instance.primaryFocus;
+  if (focus != null && focus != FocusManager.instance.rootScope) return false;
+  final kb = HardwareKeyboard.instance;
+  if (kb.isControlPressed || kb.isAltPressed || kb.isMetaPressed || kb.isShiftPressed) return false;
+  final key = e.logicalKey;
+  final down = key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.pageDown;
+  final up = key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.pageUp;
+  if (!down && !up) return false;
+  final page = key == LogicalKeyboardKey.pageDown || key == LogicalKeyboardKey.pageUp;
+  return scrollVisible(down ? 1.0 : -1.0, page: page);
+}
+
+/// Flecha arriba o abajo: desplaza la pantalla visible. Si no hay nada que desplazar (por ejemplo,
+/// en un menú corto), hace lo normal: pasar al elemento de arriba o de abajo.
+class ArrowScrollAction extends DirectionalFocusAction {
+  @override
+  void invoke(DirectionalFocusIntent intent) {
+    final vertical = intent.direction == TraversalDirection.up || intent.direction == TraversalDirection.down;
+    final focused = FocusManager.instance.primaryFocus?.context;
+    final inText = focused != null && focused.findAncestorStateOfType<EditableTextState>() != null;
+    if (vertical && !inText && scrollVisible(intent.direction == TraversalDirection.down ? 1.0 : -1.0)) return;
+    super.invoke(intent);
+  }
+}
+
+/// Re Pág / Av Pág: bajan o suben una pantalla completa de la lista visible.
+class PageScrollAction extends Action<ScrollIntent> {
+  @override
+  void invoke(ScrollIntent intent) {
+    if (intent.direction == AxisDirection.down) {
+      scrollVisible(1.0, page: intent.type == ScrollIncrementType.page);
+    } else if (intent.direction == AxisDirection.up) {
+      scrollVisible(-1.0, page: intent.type == ScrollIncrementType.page);
+    }
+  }
+}
+
+/// Desplaza la lista visible hacia abajo (1) o hacia arriba (-1). Devuelve false si no hay ninguna.
+bool scrollVisible(double sign, {bool page = false}) {
+  final target = _visibleScrollable();
+  if (target == null) return false;
+  final pos = target.position;
+  final step = page ? pos.viewportDimension * 0.85 : 80.0;
+  final to = (pos.pixels + sign * step).clamp(pos.minScrollExtent, pos.maxScrollExtent).toDouble();
+  if (to != pos.pixels) {
+    pos.animateTo(to, duration: const Duration(milliseconds: 120), curve: Curves.easeOut);
+  }
+  return true;
+}
+
+/// La lista vertical más grande que se ve en pantalla (no una tapada por otra ventana o un diálogo).
+ScrollableState? _visibleScrollable() {
+  final root = WidgetsBinding.instance.rootElement;
+  if (root == null) return null;
+  ScrollableState? best;
+  var bestArea = 0.0;
+  void visit(Element el) {
+    if (el is StatefulElement && el.state is ScrollableState) {
+      final s = el.state as ScrollableState;
+      final pos = s.position;
+      final box = el.findRenderObject();
+      if (pos.hasContentDimensions &&
+          pos.axis == Axis.vertical &&
+          pos.maxScrollExtent > pos.minScrollExtent &&
+          box is RenderBox &&
+          box.attached &&
+          box.hasSize) {
+        final area = box.size.width * box.size.height;
+        if (area > bestArea && _isOnTop(box)) {
+          best = s;
+          bestArea = area;
+        }
+      }
+    }
+    el.visitChildren(visit);
+  }
+
+  root.visitChildren(visit);
+  return best;
+}
+
+/// Si el centro de la lista se puede tocar, es la que está a la vista.
+bool _isOnTop(RenderBox box) {
+  final view = WidgetsBinding.instance.platformDispatcher.implicitView;
+  if (view == null) return false;
+  final center = box.localToGlobal(box.size.center(Offset.zero));
+  final result = HitTestResult();
+  WidgetsBinding.instance.hitTestInView(result, center, view.viewId);
+  return result.path.any((entry) => identical(entry.target, box));
 }
 
 /// Carga datos de la API y muestra cargando / error / contenido.

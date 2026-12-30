@@ -42,13 +42,42 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
 
   String get _plateValue => normalizePlate(_plate.text);
 
-  /// Sugerencias de placas registradas desde la tercera letra; si falla la consulta no se muestra nada.
+  /// Vehículos registrados guardados un momento, para buscar por número de casa sin pedirlos en cada letra.
+  List<Map<String, dynamic>> _allVehicles = const [];
+  DateTime? _allVehiclesAt;
+
+  Future<List<Map<String, dynamic>>> _vehiclesForHouse(String house) async {
+    final fresh = _allVehiclesAt != null && DateTime.now().difference(_allVehiclesAt!) < const Duration(minutes: 1);
+    if (!fresh) {
+      _allVehicles = asList(await session.api.get('/vehicles', query: {'limit': 500})).map(asMap).toList();
+      _allVehiclesAt = DateTime.now();
+    }
+    return _allVehicles
+        .where((v) => asStr(v['house']) == house && v['is_active'] != false)
+        .take(6)
+        .toList();
+  }
+
+  /// Sugerencias mientras el guarda escribe: por placa desde la tercera letra y, si escribe solo números,
+  /// también los vehículos de esa casa (por ejemplo «150»). El guarda siempre elige la placa del carro que
+  /// tiene enfrente, así el registro sigue siendo por placa. Si falla la consulta no se muestra nada.
   Future<Iterable<Map<String, dynamic>>> _suggestions(TextEditingValue value) async {
     final q = normalizePlate(value.text);
+    final house = value.text.trim();
+    final byHouse = RegExp(r'^\d{1,4}$').hasMatch(house);
     _hasSuggestions = false;
-    if (q.length < 3) return const [];
+    if (q.length < 3 && !byHouse) return const [];
     try {
-      final list = asList(await session.api.get('/vehicles', query: {'plate': q, 'limit': 6}));
+      final fromHouse = byHouse ? await _vehiclesForHouse(house) : <Map<String, dynamic>>[];
+      final fromPlate = q.length >= 3
+          ? asList(await session.api.get('/vehicles', query: {'plate': q, 'limit': 6})).map(asMap).toList()
+          : <Map<String, dynamic>>[];
+      // Primero los de la casa, luego las placas que coinciden, sin repetir
+      final seen = <String>{};
+      final list = [
+        for (final v in [...fromHouse, ...fromPlate])
+          if (seen.add(asStr(v['plate']))) v,
+      ].take(8).toList();
       // Si el guarda ya escribió la placa completa y existe, no hace falta sugerir
       if (list.length == 1 && asStr(list.first['plate']) == q) return const [];
       _hasSuggestions = list.isNotEmpty;
@@ -243,7 +272,7 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
                   ],
                   style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, letterSpacing: 4),
                   textAlign: TextAlign.center,
-                  decoration: inputDeco('Placa del vehículo', hint: 'ABC123'),
+                  decoration: inputDeco('Placa del vehículo', hint: 'ABC123 o número de casa (ej. 150)'),
                   // Con sugerencias a la vista, Enter elige la que está resaltada (flechas ↑ ↓)
                   onSubmitted: (_) {
                     if (_hasSuggestions) {

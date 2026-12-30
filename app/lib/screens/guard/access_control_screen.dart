@@ -272,7 +272,7 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
                   ],
                   style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w900, letterSpacing: 4),
                   textAlign: TextAlign.center,
-                  decoration: inputDeco('Placa del vehículo', hint: 'ABC123 o número de casa (ej. 150)'),
+                  decoration: inputDeco('Placa del vehículo', hint: 'ABC123 o N° de Casa (ej. 150)'),
                   // Con sugerencias a la vista, Enter elige la que está resaltada (flechas ↑ ↓)
                   onSubmitted: (_) {
                     if (_hasSuggestions) {

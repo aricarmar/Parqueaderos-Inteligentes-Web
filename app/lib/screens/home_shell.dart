@@ -5,6 +5,7 @@ import '../core/format.dart';
 import '../core/navigation.dart';
 import '../core/session.dart';
 import '../core/theme.dart';
+import '../widgets/clock.dart';
 import '../widgets/common.dart';
 import '../widgets/password.dart';
 import 'admin/audit_screen.dart';
@@ -185,6 +186,8 @@ class _HomeShellState extends State<HomeShell> {
           ],
         ),
         actions: [
+          // Reloj al lado del A+ (en pantallas anchas: computador y web; en el celular no cabe y va en Control de acceso)
+          if (isWide(context)) const AppBarClock(),
           const FontSizeButton(),
           const ThemeToggleButton(),
           ListenableBuilder(

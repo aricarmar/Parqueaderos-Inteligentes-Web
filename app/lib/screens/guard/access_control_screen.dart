@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../core/format.dart';
 import '../../core/session.dart';
 import '../../core/theme.dart';
+import '../../widgets/clock.dart';
 import '../../widgets/common.dart';
 
 /// Control de acceso del guarda (UC-05, RF05/RF06): ingresa la placa, el sistema valida
@@ -213,6 +214,8 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const PageHeader(title: 'Control de acceso', subtitle: 'Registre la entrada y salida de vehículos'),
+        // En el celular el reloj va aquí; en pantallas anchas está en la barra superior, al lado del A+
+        if (!isWide(context)) const BannerClock(),
         _insideCounter(),
         SectionCard(
           child: Column(
@@ -357,6 +360,25 @@ class _AccessControlScreenState extends State<AccessControlScreen> {
             if (resident != null)
               Text('${asStr(resident['full_name'])} · Casa ${asStr(resident['house'])}',
                   style: const TextStyle(color: AppColors.muted)),
+            // Hora exacta en que quedó registrado, la misma que guarda el servidor
+            if (movement['recorded_at'] != null) ...[
+              const SizedBox(height: 6),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.schedule, size: 18, color: AppColors.text),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      '${!ok ? 'Intento registrado' : asStr(movement['type']) == 'salida' ? 'Salida registrada' : 'Entrada registrada'}'
+                      ' a las ${fmtClockOf(movement['recorded_at'], h24: clockFormat.value)}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppColors.text, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            ],
             if (ok && r['spot_code'] != null && asStr(movement['type']) == 'entrada') ...[
               const SizedBox(height: 10),
               Container(
